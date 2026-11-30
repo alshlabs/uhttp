@@ -21,6 +21,7 @@ use swc_core::ecma::parser::StringInput;
 use swc_core::ecma::parser::Syntax;
 use swc_core::ecma::parser::lexer::Lexer;
 use swc_core::ecma::transforms::base::fixer::fixer;
+use swc_core::ecma::transforms::base::hygiene::hygiene;
 use swc_core::ecma::transforms::base::resolver;
 
 use super::OptimizeOptions;
@@ -72,6 +73,7 @@ pub fn optimize_module(
     let top_level_mark = Mark::new();
 
     let mut program = program.apply(resolver(unresolved_mark, top_level_mark, true));
+    let is_module = program.is_module();
 
     program = optimize(
       program,
@@ -80,7 +82,12 @@ pub fn optimize_module(
       None,
       &MinifyOptions {
         compress: options.compress.then(CompressOptions::default),
-        mangle: options.mangle.then(MangleOptions::default),
+        // Module scope is private to the module, so its bindings are as safe
+        // to rename as locals.
+        mangle: options.mangle.then(|| MangleOptions {
+          top_level: Some(is_module),
+          ..MangleOptions::default()
+        }),
         ..MinifyOptions::default()
       },
       &ExtraOptions {
@@ -89,6 +96,8 @@ pub fn optimize_module(
         mangle_name_cache: None,
       },
     );
+
+    program = program.apply(hygiene());
 
     // The minifier can drop or create parentheses, so the fixer has to run
     // after it rather than before.

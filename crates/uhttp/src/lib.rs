@@ -1,5 +1,9 @@
 #![deny(unused_crate_dependencies)]
 
+// Only the include_dir file server tests use it, which most feature sets skip.
+#[cfg(test)]
+use include_dir as _;
+
 pub mod body;
 #[cfg(feature = "file_server")]
 pub mod file_server;

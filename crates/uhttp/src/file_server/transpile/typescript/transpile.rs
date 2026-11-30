@@ -263,13 +263,14 @@ pub fn transpile(ctx: TransformerContext) -> crate::Result<TransformerResult> {
         }
 
         program = program.apply(inject_helpers(unresolved_mark));
-        program = program.apply(hygiene());
 
         if external_helpers {
           rewrite_imports(&mut program);
         }
 
         if ctx.optimize.is_enabled() {
+          let is_module = program.is_module();
+
           program = optimize(
             program,
             cm.clone(),
@@ -277,7 +278,12 @@ pub fn transpile(ctx: TransformerContext) -> crate::Result<TransformerResult> {
             None,
             &MinifyOptions {
               compress: ctx.optimize.compress.then(CompressOptions::default),
-              mangle: ctx.optimize.mangle.then(MangleOptions::default),
+              // Module scope is private to the module, so its bindings are as
+              // safe to rename as locals.
+              mangle: ctx.optimize.mangle.then(|| MangleOptions {
+                top_level: Some(is_module),
+                ..MangleOptions::default()
+              }),
               ..MinifyOptions::default()
             },
             &ExtraOptions {
@@ -287,6 +293,10 @@ pub fn transpile(ctx: TransformerContext) -> crate::Result<TransformerResult> {
             },
           );
         }
+
+        // Hygiene renames bindings and discards the syntax contexts the mangler
+        // relies on to tell them apart, so it has to run after the minifier.
+        program = program.apply(hygiene());
 
         // Runs after the minifier: it drops the parentheses the fixer adds and
         // can create expressions that need them, e.g. an object destructuring
@@ -499,6 +509,101 @@ mod tests {
     }
   }
 
+  /// Locals shadowing top level names get renamed by hygiene, which must not
+  /// collapse distinct bindings into one mangled name.
+  #[test]
+  fn mangle_keeps_distinct_bindings_distinct() {
+    let code = transpile_source(
+      SHADOWED_BINDINGS,
+      OptimizeOptions {
+        minify: true,
+        mangle: true,
+        compress: true,
+      },
+    );
+
+    for (function, names) in function_scope_bindings(&code) {
+      let mut unique = names.clone();
+      unique.sort();
+      unique.dedup();
+
+      assert_eq!(
+        unique.len(),
+        names.len(),
+        "{function} declares {names:?} more than once:\n{code}"
+      );
+    }
+  }
+
+  const SHADOWED_BINDINGS: &str = r#"
+    const id = 'x';
+    const prompt = 1;
+    const json = 2;
+
+    async function send(method: string, path: string, body?: unknown): Promise<Response> {
+      return fetch(path, { method, body: JSON.stringify(body) });
+    }
+
+    export async function updateSystemPrompt(id: string, prompt: { name: string }): Promise<unknown> {
+      const res = await send('PATCH', `/api/system-prompts/${id}`, prompt);
+      return res.json();
+    }
+
+    export async function createPrompt(prompt: unknown): Promise<string> {
+      const res = await send('POST', '/api/prompts', prompt);
+      const json: { id: string } = await res.json();
+      return json.id;
+    }
+
+    export const used = [id, prompt, json];
+  "#;
+
+  /// The parameters and block scoped declarations of every top level
+  /// function, the bindings that collide when the mangler reuses a name.
+  fn function_scope_bindings(source: &str) -> Vec<(String, Vec<String>)> {
+    use swc_core::ecma::ast::Decl;
+    use swc_core::ecma::ast::ModuleDecl;
+    use swc_core::ecma::ast::ModuleItem;
+    use swc_core::ecma::ast::Pat;
+    use swc_core::ecma::ast::Stmt;
+    use swc_core::ecma::ast::VarDeclKind;
+
+    let module = parse_javascript_module(source).expect("the output parses");
+    let ident = |pat: &Pat| pat.as_ident().map(|ident| ident.sym.to_string());
+
+    module
+      .body
+      .iter()
+      .filter_map(|item| match item {
+        ModuleItem::Stmt(Stmt::Decl(Decl::Fn(function))) => Some(function),
+        ModuleItem::ModuleDecl(ModuleDecl::ExportDecl(export)) => export.decl.as_fn_decl(),
+        _ => None,
+      })
+      .map(|function| {
+        let params = function
+          .function
+          .params
+          .iter()
+          .filter_map(|param| ident(&param.pat));
+
+        let locals = function
+          .function
+          .body
+          .iter()
+          .flat_map(|body| &body.stmts)
+          .filter_map(|stmt| stmt.as_decl()?.as_var())
+          .filter(|var| var.kind != VarDeclKind::Var)
+          .flat_map(|var| &var.decls)
+          .filter_map(|declarator| ident(&declarator.name));
+
+        (
+          function.ident.sym.to_string(),
+          params.chain(locals).collect(),
+        )
+      })
+      .collect()
+  }
+
   /// The decorator transform emits `static { ({ e: [...] } = helper(...)) }`,
   /// which is only valid while parenthesised.
   const DECORATED_ACCESSOR: &str = r#"
@@ -512,6 +617,10 @@ mod tests {
   "#;
 
   fn parse_javascript(source: &str) -> Result<(), String> {
+    parse_javascript_module(source).map(|_| ())
+  }
+
+  fn parse_javascript_module(source: &str) -> Result<swc_core::ecma::ast::Module, String> {
     use swc_core::common::FileName;
     use swc_core::common::SourceMap;
     use swc_core::common::sync::Lrc;
@@ -531,10 +640,10 @@ mod tests {
     );
 
     let mut parser = Parser::new_from(lexer);
-    let program = parser.parse_program();
+    let module = parser.parse_module();
 
-    match program {
-      Ok(_) if parser.take_errors().is_empty() => Ok(()),
+    match module {
+      Ok(module) if parser.take_errors().is_empty() => Ok(module),
       Ok(_) => Err("parser reported recoverable errors".to_string()),
       Err(error) => Err(error.kind().msg().to_string()),
     }

@@ -19,7 +19,6 @@ file_server_transpile = [
   "dep:serde_json",
   "dep:swc_core",
   "dep:grass",
-  "dep:normalize-path",
   "dep:crossbeam",
 ]
 
@@ -90,5 +89,7 @@ swc_core = { version = "82.2.0", features = [
   "ecma_transforms_typescript",
 ], optional = true }
 grass = { version = "0.13", default-features = false, optional = true }
-normalize-path = { version = "0.2.2", optional = true }
 crossbeam = { workspace = true, optional = true }
+
+[dev-dependencies]
+include_dir = { workspace = true }
